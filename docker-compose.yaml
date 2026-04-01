@@ -1,0 +1,42 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: tamara-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=tamara
+      - POSTGRES_PASSWORD=tamara123
+      - POSTGRES_DB=bnpl
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tamara -d bnpl"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  risk-service:
+    build: ./services/risk-service
+    container_name: risk-service
+    ports:
+      - "9000:9000"
+
+  checkout-api:
+    build: ./services/checkout-api
+    container_name: checkout-api
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://tamara:tamara123@tamara-postgres:5432/bnpl
+      - RISK_SERVICE_URL=http://risk-service:9000/risk/evaluate
+    depends_on:
+      postgres:
+        condition: service_healthy
+      risk-service:
+        condition: service_started
+
+volumes:
+  pgdata:
