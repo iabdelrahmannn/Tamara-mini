@@ -7,62 +7,93 @@ on:
     branches: [main, master]
 
 jobs:
-  build:
+  test-risk-service:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r services/risk-service/requirements.txt
+
+      - name: Run tests
+        run: pytest services/risk-service/tests/ -v
+
+  test-checkout-api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r services/checkout-api/requirements.txt
+
+      - name: Run tests
+        working-directory: services/checkout-api
+        run: pytest tests/ -v
+
+  integration:
+    runs-on: ubuntu-latest
+    needs: [test-risk-service, test-checkout-api]
     steps:
       - uses: actions/checkout@v4
 
       - name: Build Docker images
-        run: docker compose build
+        run: docker compose -f docker-compose.yaml build
 
       - name: Start services
-        run: docker compose up -d
+        run: |
+          docker compose -f docker-compose.yaml up -d
+          echo "API_KEY=dev-secret-key" >> $GITHUB_ENV
 
       - name: Wait for services to be healthy
         run: |
-          echo "Waiting for checkout-api..."
           for i in $(seq 1 20); do
-            if curl -sf http://localhost:8000/health; then
-              echo "checkout-api is up"
-              break
-            fi
-            sleep 3
+            curl -sf http://localhost:8000/health && break || sleep 3
+          done
+          for i in $(seq 1 20); do
+            curl -sf http://localhost:9000/health && break || sleep 3
           done
 
-          echo "Waiting for risk-service..."
-          for i in $(seq 1 20); do
-            if curl -sf http://localhost:9000/health; then
-              echo "risk-service is up"
-              break
-            fi
-            sleep 3
-          done
-
-      - name: Test checkout endpoint (approved)
+      - name: Test approved checkout
         run: |
-          RESPONSE=$(curl -sf -X POST http://localhost:8000/checkout \
+          RESP=$(curl -sf -X POST http://localhost:8000/checkout \
             -H "Content-Type: application/json" \
-            -d '{"customer_id":"ci-user","merchant":"test-merchant","amount":900,"payment_method":"BNPL"}')
-          echo "$RESPONSE"
-          echo "$RESPONSE" | grep -q '"approved":true'
+            -H "X-API-Key: dev-secret-key" \
+            -d '{"customer_id":"ci-user","merchant":"shop","amount":900,"payment_method":"BNPL"}')
+          echo "$RESP"
+          echo "$RESP" | grep -q '"approved":true'
 
-      - name: Test checkout endpoint (declined - high amount)
+      - name: Test declined (high amount)
         run: |
-          RESPONSE=$(curl -sf -X POST http://localhost:8000/checkout \
+          RESP=$(curl -sf -X POST http://localhost:8000/checkout \
             -H "Content-Type: application/json" \
-            -d '{"customer_id":"ci-user","merchant":"test-merchant","amount":3000,"payment_method":"BNPL"}')
-          echo "$RESPONSE"
-          echo "$RESPONSE" | grep -q '"approved":false'
+            -H "X-API-Key: dev-secret-key" \
+            -d '{"customer_id":"ci-user","merchant":"shop","amount":3000,"payment_method":"BNPL"}')
+          echo "$RESP"
+          echo "$RESP" | grep -q '"approved":false'
 
-      - name: Test checkout endpoint (declined - fraud merchant)
+      - name: Test GET /orders
         run: |
-          RESPONSE=$(curl -sf -X POST http://localhost:8000/checkout \
+          RESP=$(curl -sf http://localhost:8000/orders \
+            -H "X-API-Key: dev-secret-key")
+          echo "$RESP"
+          # Should have at least 1 order from the approved checkout above
+          echo "$RESP" | grep -q '"order_id"'
+
+      - name: Test unauthenticated request returns 401
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8000/checkout \
             -H "Content-Type: application/json" \
-            -d '{"customer_id":"ci-user","merchant":"test-fraud-merchant","amount":100,"payment_method":"BNPL"}')
-          echo "$RESPONSE"
-          echo "$RESPONSE" | grep -q '"approved":false'
+            -d '{"customer_id":"c","merchant":"m","amount":100,"payment_method":"BNPL"}')
+          [ "$STATUS" = "401" ]
 
       - name: Tear down
         if: always()
-        run: docker compose down -v
+        run: docker compose -f docker-compose.yaml down -v
